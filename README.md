@@ -13,7 +13,10 @@ The implementation is dependency-light and intended to be easy to inspect, build
 - Immutable binary SSTable files
 - Newest-to-oldest read layering across memtable and SSTables
 - Tombstone-aware background compaction
-- Static leader-follower write replication over TCP
+- Static leader-follower write replication over length-prefixed TCP frames
+- Leader-originated replication sequence numbers
+- Follower catch-up from the leader's retained replication history
+- Optional semi-synchronous write acknowledgements
 - CLI client, node process, storage tests, and a benchmark executable
 
 ## Architecture
@@ -59,8 +62,8 @@ Start a leader:
 Start two followers:
 
 ```powershell
-.\build\kv_node.exe --id n2 --port 7002 --data data\n2
-.\build\kv_node.exe --id n3 --port 7003 --data data\n3
+.\build\kv_node.exe --id n2 --port 7002 --data data\n2 --leader-addr 127.0.0.1:7001
+.\build\kv_node.exe --id n3 --port 7003 --data data\n3 --leader-addr 127.0.0.1:7001
 ```
 
 Write and read through the client:
@@ -77,20 +80,36 @@ Follower reads are served locally:
 .\build\kv_client.exe 127.0.0.1 7002 GET user:1
 ```
 
-## Command Protocol
+To require one follower acknowledgement before acknowledging a client write:
 
-The current TCP protocol is line-oriented:
-
-```text
-GET <hex-key>
-PUT <hex-key> <hex-value>
-DELETE <hex-key>
-REPL PUT <hex-key> <hex-value>
-REPL DELETE <hex-key>
-PING
+```powershell
+.\build\kv_node.exe --id n1 --port 7001 --data data\n1 --leader --sync-acks 1 --peer 127.0.0.1:7002
 ```
 
-The CLI hex-encodes keys and values before sending them, so values may contain spaces and arbitrary byte-like content.
+## Command Protocol
+
+The TCP protocol uses a 4-byte big-endian length prefix followed by a binary payload. This replaced the earlier line-oriented protocol, so older clients are not wire-compatible.
+
+```text
+uint32 payload_size
+uint8  message_type
+uint64 sequence
+uint32 key_size
+bytes  key
+uint32 value_size
+bytes  value
+uint32 record_count
+repeated {
+  uint8  record_type
+  uint64 record_sequence
+  uint32 record_key_size
+  bytes  record_key
+  uint32 record_value_size
+  bytes  record_value
+}
+```
+
+Keys and values are carried as raw byte strings. Values containing `\n` and `\0` are covered by the replication test.
 
 ## Storage Format
 
@@ -128,6 +147,8 @@ Single-node writes are applied after the WAL record has been appended. On restar
 
 In replicated mode, only the leader accepts writes. A leader applies the write locally, acknowledges the client, and forwards the mutation to configured followers. Followers may serve reads from their local state, so follower reads are eventually consistent and may lag behind the leader.
 
+Each replicated mutation carries the leader's sequence number. Followers persist their last applied sequence through the storage engine metadata. On startup, a follower configured with `--leader-addr` asks the leader for records after its local sequence and applies the returned batch before accepting traffic.
+
 ## Tests
 
 ```powershell
@@ -140,6 +161,14 @@ The storage test covers:
 - partial WAL tail handling
 - tombstone survival through compaction
 - read-after-flush correctness
+
+The replication test covers:
+
+- follower write rejection with a clear not-leader error
+- length-prefixed framing with a deliberately dribbled request body
+- binary values containing newline and NUL bytes
+- delete propagation
+- follower restart and catch-up after missed leader writes
 
 ## Benchmark
 
@@ -160,15 +189,13 @@ Random reads currently scan records inside SSTables. Sparse indexes and bloom fi
 
 - Replication uses a static leader; there is no leader election yet.
 - Writes are not committed by majority quorum.
-- Followers do not catch up from persisted replication offsets after downtime.
-- The TCP protocol is line-oriented rather than length-prefixed binary framing.
+- Catch-up depends on the leader's retained `history.log`; snapshot transfer is not implemented.
 - SSTables do not yet include sparse indexes or bloom filters.
 - Snapshotting, membership changes, and sharding are outside the current implementation.
 
 ## Roadmap
 
-- Length-prefixed network framing with request IDs
-- Follower catch-up from leader log offsets
+- Request IDs and pipelined client connections
 - Sparse SSTable indexes and bloom filters
 - Raft leader election and term tracking
 - Majority-persisted commit index

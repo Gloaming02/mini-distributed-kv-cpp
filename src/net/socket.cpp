@@ -1,5 +1,6 @@
 #include "net/socket.h"
 
+#include <array>
 #include <stdexcept>
 #include <utility>
 
@@ -78,21 +79,7 @@ bool TcpConnection::send_line(const std::string& line) {
         payload.push_back('\n');
     }
 
-    const char* data = payload.data();
-    std::size_t remaining = payload.size();
-    while (remaining > 0) {
-#ifdef _WIN32
-        int sent = ::send(static_cast<SOCKET>(fd_), data, static_cast<int>(remaining), 0);
-#else
-        ssize_t sent = ::send(static_cast<int>(fd_), data, remaining, 0);
-#endif
-        if (sent <= 0) {
-            return false;
-        }
-        data += sent;
-        remaining -= static_cast<std::size_t>(sent);
-    }
-    return true;
+    return send_all(payload.data(), payload.size());
 }
 
 std::optional<std::string> TcpConnection::read_line() {
@@ -115,6 +102,77 @@ std::optional<std::string> TcpConnection::read_line() {
         }
     }
     return line;
+}
+
+bool TcpConnection::send_bytes(const std::string& bytes) {
+    return send_all(bytes.data(), bytes.size());
+}
+
+bool TcpConnection::send_frame(const std::string& payload) {
+    if (payload.size() > 64u * 1024u * 1024u) {
+        return false;
+    }
+    const auto size = static_cast<std::uint32_t>(payload.size());
+    std::array<char, 4> header{
+        static_cast<char>((size >> 24u) & 0xffu),
+        static_cast<char>((size >> 16u) & 0xffu),
+        static_cast<char>((size >> 8u) & 0xffu),
+        static_cast<char>(size & 0xffu),
+    };
+    return send_all(header.data(), header.size()) && send_all(payload.data(), payload.size());
+}
+
+std::optional<std::string> TcpConnection::read_frame() {
+    std::array<char, 4> header{};
+    if (!recv_all(header.data(), header.size())) {
+        return std::nullopt;
+    }
+    std::uint32_t size = 0;
+    for (char byte : header) {
+        size = (size << 8u) | static_cast<unsigned char>(byte);
+    }
+    if (size > 64u * 1024u * 1024u) {
+        return std::nullopt;
+    }
+    std::string payload(size, '\0');
+    if (!payload.empty() && !recv_all(payload.data(), payload.size())) {
+        return std::nullopt;
+    }
+    return payload;
+}
+
+bool TcpConnection::send_all(const char* data, std::size_t size) {
+    std::size_t remaining = size;
+    while (remaining > 0) {
+#ifdef _WIN32
+        int sent = ::send(static_cast<SOCKET>(fd_), data, static_cast<int>(remaining), 0);
+#else
+        ssize_t sent = ::send(static_cast<int>(fd_), data, remaining, 0);
+#endif
+        if (sent <= 0) {
+            return false;
+        }
+        data += sent;
+        remaining -= static_cast<std::size_t>(sent);
+    }
+    return true;
+}
+
+bool TcpConnection::recv_all(char* data, std::size_t size) {
+    std::size_t remaining = size;
+    while (remaining > 0) {
+#ifdef _WIN32
+        int received = ::recv(static_cast<SOCKET>(fd_), data, static_cast<int>(remaining), 0);
+#else
+        ssize_t received = ::recv(static_cast<int>(fd_), data, remaining, 0);
+#endif
+        if (received <= 0) {
+            return false;
+        }
+        data += received;
+        remaining -= static_cast<std::size_t>(received);
+    }
+    return true;
 }
 
 TcpListener::TcpListener() : fd_(invalid_socket_value) {}

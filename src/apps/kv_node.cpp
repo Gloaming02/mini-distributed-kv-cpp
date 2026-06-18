@@ -7,7 +7,8 @@
 namespace {
 
 void usage() {
-    std::cerr << "usage: kv_node --id <id> --port <port> --data <dir> [--leader] [--peer host:port]\n";
+    std::cerr << "usage: kv_node --id <id> --port <port> --data <dir> [--leader]\n"
+              << "               [--peer host:port] [--leader-addr host:port] [--sync-acks n]\n";
 }
 
 }  // namespace
@@ -27,6 +28,10 @@ int main(int argc, char** argv) {
             config.leader = true;
         } else if (arg == "--peer" && i + 1 < argc) {
             config.peers.push_back(kv::server::parse_peer(argv[++i]));
+        } else if (arg == "--leader-addr" && i + 1 < argc) {
+            config.leader_address = kv::server::parse_peer(argv[++i]);
+        } else if (arg == "--sync-acks" && i + 1 < argc) {
+            config.required_follower_acks = static_cast<std::size_t>(std::stoull(argv[++i]));
         } else if (arg == "--flush-threshold" && i + 1 < argc) {
             config.storage.memtable_flush_threshold = static_cast<std::size_t>(std::stoull(argv[++i]));
         } else {

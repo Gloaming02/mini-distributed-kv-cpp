@@ -20,8 +20,13 @@ public:
     void close();
     bool send_line(const std::string& line);
     std::optional<std::string> read_line();
+    bool send_bytes(const std::string& bytes);
+    bool send_frame(const std::string& payload);
+    std::optional<std::string> read_frame();
 
 private:
+    bool send_all(const char* data, std::size_t size);
+    bool recv_all(char* data, std::size_t size);
     std::intptr_t fd_;
 };
 

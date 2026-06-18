@@ -1,9 +1,8 @@
 #include "server/kv_server.h"
 
-#include "common/codec.h"
+#include "net/protocol.h"
 
 #include <iostream>
-#include <sstream>
 #include <stdexcept>
 #include <utility>
 
@@ -14,6 +13,9 @@ KvServer::KvServer(ServerConfig config)
 
 void KvServer::run() {
     engine_.open();
+    if (!config_.leader) {
+        catch_up_from_leader();
+    }
     listener_.bind_and_listen(config_.port);
     running_ = true;
 
@@ -35,87 +37,84 @@ void KvServer::stop() {
 }
 
 void KvServer::handle_connection(net::TcpConnection connection) {
-    auto line = connection.read_line();
-    if (!line) {
+    auto payload = connection.read_frame();
+    if (!payload) {
         return;
     }
 
-    std::string response;
+    net::Message response;
     try {
-        response = handle_command(*line);
+        response = handle_message(net::decode_message(*payload));
     } catch (const std::exception& ex) {
-        response = std::string("ERR ") + ex.what();
+        response = net::error(ex.what());
     }
-    connection.send_line(response);
+    connection.send_frame(net::encode_message(response));
 }
 
-std::string KvServer::handle_command(const std::string& line) {
-    auto parts = common::split(line, ' ');
-    if (parts.empty()) {
-        return "ERR empty command";
-    }
+net::Message KvServer::handle_message(const net::Message& message) {
+    switch (message.type) {
+    case net::MessageType::Ping:
+        return net::ok(engine_.last_sequence());
 
-    const bool replicated = parts[0] == "REPL";
-    const std::size_t offset = replicated ? 1 : 0;
-    if (parts.size() <= offset) {
-        return "ERR malformed command";
-    }
-
-    const auto& command = parts[offset];
-    if (command == "PING") {
-        return "OK PONG";
-    }
-
-    if (!replicated && !config_.leader && (command == "PUT" || command == "DELETE")) {
-        return "ERR not leader";
-    }
-
-    if (command == "GET") {
-        if (parts.size() != offset + 2) {
-            return "ERR usage: GET <hex-key>";
-        }
-        auto key = common::hex_decode(parts[offset + 1]);
-        auto value = engine_.get(key);
+    case net::MessageType::Get: {
+        auto value = engine_.get(message.key);
         if (!value) {
-            return "NOT_FOUND";
+            return net::not_found();
         }
-        return "OK " + common::hex_encode(*value);
+        return net::value(*value);
     }
 
-    if (command == "PUT") {
-        if (parts.size() != offset + 3) {
-            return "ERR usage: PUT <hex-key> <hex-value>";
+    case net::MessageType::Put: {
+        if (!config_.leader) {
+            return net::error("not leader" + leader_hint());
         }
-        auto key = common::hex_decode(parts[offset + 1]);
-        auto value = common::hex_decode(parts[offset + 2]);
-        engine_.put(key, value);
-        if (!replicated) {
-            replicate("REPL PUT " + parts[offset + 1] + " " + parts[offset + 2]);
+        std::lock_guard<std::mutex> guard(write_mutex_);
+        auto record = engine_.put(message.key, message.value);
+        const auto acks = replicate(record);
+        if (acks < config_.required_follower_acks) {
+            return net::error("replication ack requirement not met");
         }
-        return "OK";
+        return net::ok(record.sequence);
     }
 
-    if (command == "DELETE") {
-        if (parts.size() != offset + 2) {
-            return "ERR usage: DELETE <hex-key>";
+    case net::MessageType::Delete: {
+        if (!config_.leader) {
+            return net::error("not leader" + leader_hint());
         }
-        auto key = common::hex_decode(parts[offset + 1]);
-        engine_.erase(key);
-        if (!replicated) {
-            replicate("REPL DELETE " + parts[offset + 1]);
+        std::lock_guard<std::mutex> guard(write_mutex_);
+        auto record = engine_.erase(message.key);
+        const auto acks = replicate(record);
+        if (acks < config_.required_follower_acks) {
+            return net::error("replication ack requirement not met");
         }
-        return "OK";
+        return net::ok(record.sequence);
     }
 
-    if (command == "COMPACT") {
+    case net::MessageType::Replicate:
+        for (const auto& record : message.records) {
+            engine_.apply(record);
+        }
+        return net::ok(engine_.last_sequence());
+
+    case net::MessageType::Catchup: {
+        net::Message response;
+        response.type = net::MessageType::Records;
+        response.sequence = engine_.last_sequence();
+        response.records = engine_.records_after(message.sequence);
+        return response;
+    }
+
+    case net::MessageType::Compact:
         engine_.compact();
-        return "OK";
-    }
+        return net::ok(engine_.last_sequence());
 
-    return "ERR unknown command";
+    default:
+        return net::error("unknown message type");
+    }
 }
 
-void KvServer::replicate(const std::string& command) {
+std::size_t KvServer::replicate(const storage::Record& record) {
+    std::size_t acks = 0;
     for (const auto& peer : config_.peers) {
         auto connection = net::connect_to(peer.host, peer.port);
         if (!connection.valid()) {
@@ -123,13 +122,67 @@ void KvServer::replicate(const std::string& command) {
                       << peer.host << ":" << peer.port << std::endl;
             continue;
         }
-        connection.send_line(command);
-        auto response = connection.read_line();
-        if (!response || response->rfind("OK", 0) != 0) {
+        net::Message request;
+        request.type = net::MessageType::Replicate;
+        request.sequence = record.sequence;
+        request.records.push_back(record);
+        connection.send_frame(net::encode_message(request));
+        auto response_payload = connection.read_frame();
+        if (!response_payload) {
             std::cerr << "replication failed on " << peer.host << ":" << peer.port
-                      << " response=" << (response ? *response : "<none>") << std::endl;
+                      << " response=<none>" << std::endl;
+            continue;
         }
+        auto response = net::decode_message(*response_payload);
+        if (response.type != net::MessageType::Ok) {
+            std::cerr << "replication failed on " << peer.host << ":" << peer.port
+                      << " response=" << response.value << std::endl;
+            continue;
+        }
+        ++acks;
     }
+    return acks;
+}
+
+void KvServer::catch_up_from_leader() {
+    if (!config_.leader_address) {
+        return;
+    }
+    auto connection = net::connect_to(config_.leader_address->host, config_.leader_address->port);
+    if (!connection.valid()) {
+        std::cerr << "catch-up skipped: cannot connect to leader "
+                  << config_.leader_address->host << ":" << config_.leader_address->port << std::endl;
+        return;
+    }
+
+    net::Message request;
+    request.type = net::MessageType::Catchup;
+    request.sequence = engine_.last_sequence();
+    connection.send_frame(net::encode_message(request));
+    auto response_payload = connection.read_frame();
+    if (!response_payload) {
+        std::cerr << "catch-up failed: no leader response" << std::endl;
+        return;
+    }
+    auto response = net::decode_message(*response_payload);
+    if (response.type != net::MessageType::Records) {
+        std::cerr << "catch-up failed: " << response.value << std::endl;
+        return;
+    }
+    for (const auto& record : response.records) {
+        engine_.apply(record);
+    }
+    if (!response.records.empty()) {
+        std::cout << config_.node_id << " caught up " << response.records.size()
+                  << " records from leader" << std::endl;
+    }
+}
+
+std::string KvServer::leader_hint() const {
+    if (!config_.leader_address) {
+        return "";
+    }
+    return " leader=" + config_.leader_address->host + ":" + std::to_string(config_.leader_address->port);
 }
 
 Peer parse_peer(const std::string& text) {

@@ -1,4 +1,4 @@
-#include "common/codec.h"
+#include "net/protocol.h"
 #include "net/socket.h"
 
 #include <cstdint>
@@ -27,20 +27,24 @@ int main(int argc, char** argv) {
     const auto port = static_cast<std::uint16_t>(std::stoi(argv[2]));
     const std::string command = argv[3];
 
-    std::string request;
+    kv::net::Message request;
     if (command == "GET" && argc == 5) {
-        request = "GET " + kv::common::hex_encode(argv[4]);
+        request.type = kv::net::MessageType::Get;
+        request.key = argv[4];
     } else if (command == "PUT" && argc >= 6) {
         std::ostringstream value;
         for (int i = 5; i < argc; ++i) {
             if (i > 5) value << ' ';
             value << argv[i];
         }
-        request = "PUT " + kv::common::hex_encode(argv[4]) + " " + kv::common::hex_encode(value.str());
+        request.type = kv::net::MessageType::Put;
+        request.key = argv[4];
+        request.value = value.str();
     } else if (command == "DELETE" && argc == 5) {
-        request = "DELETE " + kv::common::hex_encode(argv[4]);
+        request.type = kv::net::MessageType::Delete;
+        request.key = argv[4];
     } else if (command == "COMPACT" && argc == 4) {
-        request = "COMPACT";
+        request.type = kv::net::MessageType::Compact;
     } else {
         usage();
         return 1;
@@ -52,17 +56,33 @@ int main(int argc, char** argv) {
         return 2;
     }
 
-    connection.send_line(request);
-    auto response = connection.read_line();
-    if (!response) {
+    connection.send_frame(kv::net::encode_message(request));
+    auto response_payload = connection.read_frame();
+    if (!response_payload) {
         std::cerr << "no response\n";
         return 3;
     }
 
-    if (response->rfind("OK ", 0) == 0) {
-        std::cout << kv::common::hex_decode(response->substr(3)) << '\n';
-    } else {
-        std::cout << *response << '\n';
+    auto response = kv::net::decode_message(*response_payload);
+    switch (response.type) {
+    case kv::net::MessageType::Ok:
+        std::cout << "OK";
+        if (response.sequence > 0) {
+            std::cout << " seq=" << response.sequence;
+        }
+        std::cout << '\n';
+        return 0;
+    case kv::net::MessageType::Value:
+        std::cout << response.value << '\n';
+        return 0;
+    case kv::net::MessageType::NotFound:
+        std::cout << "NOT_FOUND\n";
+        return 0;
+    case kv::net::MessageType::Error:
+        std::cout << "ERR " << response.value << '\n';
+        return 4;
+    default:
+        std::cout << "ERR unexpected response\n";
+        return 4;
     }
-    return response->rfind("ERR", 0) == 0 ? 4 : 0;
 }

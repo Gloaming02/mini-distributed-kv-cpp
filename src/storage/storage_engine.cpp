@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <fstream>
 #include <stdexcept>
 #include <utility>
 
@@ -22,7 +23,9 @@ std::uint64_t sstable_id_from_path(const std::filesystem::path& path) {
 }  // namespace
 
 StorageEngine::StorageEngine(StorageOptions options)
-    : options_(std::move(options)), wal_(options_.data_dir / "wal.log") {}
+    : options_(std::move(options)),
+      wal_(options_.data_dir / "wal.log"),
+      history_(options_.data_dir / "history.log") {}
 
 StorageEngine::~StorageEngine() {
     {
@@ -39,30 +42,53 @@ void StorageEngine::open() {
     std::filesystem::create_directories(options_.data_dir);
     std::filesystem::create_directories(sst_dir());
     load_sstable_paths();
+    load_sequence_meta();
 
     for (const auto& record : wal_.replay()) {
         apply_to_memtable(record);
         next_sequence_ = std::max(next_sequence_, record.sequence + 1);
     }
     wal_.open();
+    history_.open();
     start_background_compaction();
 }
 
-void StorageEngine::put(const std::string& key, const std::string& value) {
+Record StorageEngine::put(const std::string& key, const std::string& value) {
     std::lock_guard<std::mutex> guard(mutex_);
     Record record{RecordType::Put, key, value, next_sequence_++};
     wal_.append(record);
+    history_.append(record);
     apply_to_memtable(record);
+    persist_sequence_meta();
     if (memtable_.size() >= options_.memtable_flush_threshold) {
         flush_unlocked();
     }
+    return record;
 }
 
-void StorageEngine::erase(const std::string& key) {
+Record StorageEngine::erase(const std::string& key) {
     std::lock_guard<std::mutex> guard(mutex_);
     Record record{RecordType::Delete, key, "", next_sequence_++};
     wal_.append(record);
+    history_.append(record);
     apply_to_memtable(record);
+    persist_sequence_meta();
+    if (memtable_.size() >= options_.memtable_flush_threshold) {
+        flush_unlocked();
+    }
+    return record;
+}
+
+void StorageEngine::apply(const Record& record) {
+    std::lock_guard<std::mutex> guard(mutex_);
+    if (record.sequence < next_sequence_) {
+        return;
+    }
+    wal_.append(record);
+    history_.append(record);
+    apply_to_memtable(record);
+    next_sequence_ = std::max(next_sequence_, record.sequence + 1);
+    persist_sequence_meta();
     if (memtable_.size() >= options_.memtable_flush_threshold) {
         flush_unlocked();
     }
@@ -89,6 +115,25 @@ std::optional<std::string> StorageEngine::get(const std::string& key) {
         return record->value;
     }
     return std::nullopt;
+}
+
+std::uint64_t StorageEngine::last_sequence() const {
+    std::lock_guard<std::mutex> guard(mutex_);
+    return next_sequence_ == 0 ? 0 : next_sequence_ - 1;
+}
+
+std::vector<Record> StorageEngine::records_after(std::uint64_t sequence) const {
+    std::lock_guard<std::mutex> guard(mutex_);
+    std::vector<Record> records;
+    for (const auto& record : history_.replay()) {
+        if (record.sequence > sequence) {
+            records.push_back(record);
+        }
+    }
+    std::sort(records.begin(), records.end(), [](const auto& lhs, const auto& rhs) {
+        return lhs.sequence < rhs.sequence;
+    });
+    return records;
 }
 
 void StorageEngine::flush() {
@@ -188,8 +233,37 @@ std::filesystem::path StorageEngine::sst_dir() const {
     return options_.data_dir / "sst";
 }
 
+std::filesystem::path StorageEngine::sequence_meta_path() const {
+    return options_.data_dir / "sequence.meta";
+}
+
 std::filesystem::path StorageEngine::next_sstable_path() {
     return sst_dir() / ("sst_" + std::to_string(next_sstable_id_++) + ".db");
+}
+
+void StorageEngine::load_sequence_meta() {
+    std::ifstream in(sequence_meta_path());
+    std::uint64_t sequence = 0;
+    if (in >> sequence) {
+        next_sequence_ = std::max(next_sequence_, sequence + 1);
+    }
+}
+
+void StorageEngine::persist_sequence_meta() {
+    const auto tmp = sequence_meta_path().string() + ".tmp";
+    {
+        std::ofstream out(tmp, std::ios::trunc);
+        if (!out) {
+            throw std::runtime_error("failed to write sequence metadata");
+        }
+        out << (next_sequence_ - 1) << '\n';
+    }
+    std::error_code ec;
+    std::filesystem::rename(tmp, sequence_meta_path(), ec);
+    if (ec) {
+        std::filesystem::remove(sequence_meta_path());
+        std::filesystem::rename(tmp, sequence_meta_path());
+    }
 }
 
 void StorageEngine::load_sstable_paths() {
